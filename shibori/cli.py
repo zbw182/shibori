@@ -46,6 +46,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 DEFAULT_MODEL = os.environ.get("SHIBORI_MODEL", "gemini-3.8-flash")
 TASTE_PROFILE_PATH = Path(__file__).resolve().parent.parent / "taste_profile.md"
+DEFAULT_NO_SELECT_DIR = Path.home() / ".config" / "shibori" / "no_select"
 
 
 def load_taste_profile() -> str:
@@ -55,6 +56,38 @@ def load_taste_profile() -> str:
         if txt:
             return f"\n\nPHOTOGRAPHER PERSONAL TASTE PROFILE (HIGH PRIORITY — FOLLOW CLOSELY):\n{txt}"
     return ""
+
+
+def load_no_select_bundle(no_select_dir: Path | None = None) -> tuple[bytes | None, set[str], int]:
+    """Load local no-select people reference strip (in-memory JPEG) and blocked filenames."""
+    ns_dir = no_select_dir or DEFAULT_NO_SELECT_DIR
+    if not ns_dir.is_dir():
+        return None, set(), 0
+
+    blocked: set[str] = set()
+    bf_path = ns_dir / "blocked_files.json"
+    if bf_path.is_file():
+        try:
+            blocked.update(json.loads(bf_path.read_text(encoding="utf-8")).get("blocked_filenames") or [])
+        except Exception:
+            pass
+
+    ref_imgs = sorted(
+        p for p in ns_dir.iterdir()
+        if p.is_file() and not p.name.startswith("_") and p.suffix.lower() in IMG_EXTS
+    )
+    if not ref_imgs:
+        return None, blocked, 0
+
+    tw, th = 280, 320
+    strip = Image.new("RGB", (tw * len(ref_imgs), th), (14, 14, 14))
+    for i, rp in enumerate(ref_imgs):
+        im = Image.open(rp).convert("RGB")
+        im.thumbnail((tw, th), Image.Resampling.LANCZOS)
+        strip.paste(im, (i * tw + (tw - im.width) // 2, (th - im.height) // 2))
+    buf = io.BytesIO()
+    strip.save(buf, format="JPEG", quality=85)
+    return buf.getvalue(), blocked, len(ref_imgs)
 CACHE_SCHEMA_VERSION = 2
 
 RAW_EXTS = {".arw", ".cr3", ".nef", ".raf", ".dng"}
@@ -768,6 +801,7 @@ def run_contact_sheet_culling(
     work_dir: Path,
     flow: str,
     model: str,
+    no_select_strip: bytes | None = None,
 ) -> list[PhotoMeta]:
     thumbs_dir = cache_dir / "thumbs_420"
     sheets_dir = work_dir / "cull_sheets"
@@ -782,15 +816,23 @@ def run_contact_sheet_culling(
     elif flow == "landscapes":
         flow_hint = "\nUSER FLOW PREFERENCE: Prioritize **landscapes, street, architecture & atmospheric travel scenes** (score posed portraits <= 6.0)."
 
+    ns_b64 = base64.b64encode(no_select_strip).decode("ascii") if no_select_strip else None
+
     def cull_sheet(args_tuple: tuple[int, list[PhotoMeta]]) -> None:
         idx, chunk = args_tuple
         sheet_path = sheets_dir / f"sheet_{idx:02d}.jpg"
         build_contact_sheet(chunk, thumbs_dir, sheet_path, cols=4, tile_w=420, tile_h=315, high_res=False)
         b64 = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
-        user_parts = [
+        user_parts: list[dict[str, Any]] = []
+        if ns_b64:
+            user_parts.extend([
+                {"text": "NO-SELECT PEOPLE EXCLUSION (MANDATORY): If ANY tile on the contact sheet features ANY person shown in this reference strip, you MUST immediately reject it with genre='skip', score=1.0, note='no-select person'."},
+                {"inlineData": {"mimeType": "image/jpeg", "data": ns_b64}},
+            ])
+        user_parts.extend([
             {"text": f"Contact sheet {idx + 1}/{len(chunks)} containing {len(chunk)} frames ([0]..[{len(chunk)-1}]).{flow_hint}"},
             {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
-        ]
+        ])
         res = call_gemini_json(CULL_SYSTEM_PROMPT + load_taste_profile(), user_parts, model=model, thinking_level="LOW")
         for f_item in res.get("frames") or []:
             fid = int(f_item.get("id", -1))
@@ -983,12 +1025,14 @@ def run_hero_verification(
     cache_dir: Path,
     work_dir: Path,
     model: str,
+    no_select_strip: bytes | None = None,
 ) -> list[PhotoMeta]:
     """High-res 2x2 inspection (820px/tile + 1:1 subject insets) on shortlisted finalists."""
     sheets_dir = work_dir / "hero_sheets"
     sheets_dir.mkdir(parents=True, exist_ok=True)
     chunks = [shortlist[i : i + 4] for i in range(0, len(shortlist), 4)]
     print(f"[Stage 3] High-res hero verification on {len(shortlist)} finalists ({len(chunks)} 2x2 sheets)...", flush=True)
+    ns_b64 = base64.b64encode(no_select_strip).decode("ascii") if no_select_strip else None
 
     def inspect_chunk(args_tuple: tuple[int, list[PhotoMeta]]) -> None:
         idx, chunk = args_tuple
@@ -1008,10 +1052,16 @@ def run_hero_verification(
             f"[{i}] {m.filename} [{m.genre}] | {int(m.focal_mm)}mm f/{m.f_number} ISO {m.iso} | burst x{m.burst_size} | tech={m.tech_score}"
             for i, m in enumerate(chunk)
         ]
-        user_parts = [
+        user_parts: list[dict[str, Any]] = []
+        if ns_b64:
+            user_parts.extend([
+                {"text": "NO-SELECT PEOPLE EXCLUSION (MANDATORY): If ANY finalist features ANY person shown in this reference strip, score ALL dimensions 1.0 and add 'no-select person' to micro_flaws so it is strictly excluded."},
+                {"inlineData": {"mimeType": "image/jpeg", "data": ns_b64}},
+            ])
+        user_parts.extend([
             {"text": "High-res 2x2 finalist inspection sheet:\n" + "\n".join(meta_lines)},
             {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
-        ]
+        ])
         res = call_gemini_json(HERO_SYSTEM_PROMPT + load_taste_profile(), user_parts, model=model, thinking_level="MEDIUM")
         for f_item in res.get("frames") or []:
             fid = int(f_item.get("id", -1))
@@ -1263,6 +1313,7 @@ def main() -> None:
     parser.add_argument("--exclude-json", type=Path, default=None, help="Exclude filenames/hashes already picked in a prior selected.json")
     parser.add_argument("--no-cache", action="store_true", help="Bypass persistent Stage 1 scan cache")
     parser.add_argument("--no-burst-reopen", action="store_true", help="Skip Stage 2.5 burst re-opening")
+    parser.add_argument("--no-select-dir", type=Path, default=None, help="Directory of reference portraits of people to exclude (default: ~/.config/shibori/no_select)")
     args = parser.parse_args()
 
     if not args.shoot_dir.is_dir():
@@ -1288,6 +1339,11 @@ def main() -> None:
         print("No supported photos found.", file=sys.stderr)
         sys.exit(1)
     winners, burst_map = cluster_bursts(photos, burst_window_s=args.burst_window)
+    no_select_strip, blocked_files, ns_count = load_no_select_bundle(args.no_select_dir)
+    if ns_count or blocked_files:
+        print(f"[No-Select] Loaded {ns_count} reference person(s) & {len(blocked_files)} blocked filename(s)", flush=True)
+    if blocked_files:
+        winners = [m for m in winners if m.filename not in blocked_files]
     if args.exclude_json and args.exclude_json.exists():
         prev = json.loads(args.exclude_json.read_text(encoding="utf-8"))
         prev_names = {h["filename"] for h in (prev.get("heroes") or [])}
@@ -1300,14 +1356,19 @@ def main() -> None:
         print(f"[Stage 1] Excluded {before_n - len(winners)} previously selected moments -> {len(winners)} fresh moments", flush=True)
     candidates = cap_candidates_intelligently(winners, args.max_candidates)
 
-    culled = run_contact_sheet_culling(candidates, cache_dir, work_dir, flow=args.flow, model=args.model)
+    culled = run_contact_sheet_culling(
+        candidates, cache_dir, work_dir, flow=args.flow, model=args.model, no_select_strip=no_select_strip
+    )
     shortlist_n = min(len(culled), max(args.top * 2, 16))
     shortlist = [m for m in culled if m.genre != "skip"][:shortlist_n]
 
     if not args.no_burst_reopen:
         shortlist = reopen_shortlisted_bursts(shortlist, burst_map, cache_dir, work_dir, model=args.model)
 
-    verified = run_hero_verification(shortlist, cache_dir, work_dir, model=args.model)
+    verified = run_hero_verification(
+        shortlist, cache_dir, work_dir, model=args.model, no_select_strip=no_select_strip
+    )
+    verified = [m for m in verified if not any("no-select" in fl.lower() for fl in m.micro_flaws)]
     heroes = curate_final_set(verified, top_n=args.top, flow=args.flow, cache_dir=cache_dir, work_dir=work_dir, model=args.model)
 
     hero_sheet = out_dir / "heroes_contact_sheet.jpg"
