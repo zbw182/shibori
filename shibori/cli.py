@@ -728,6 +728,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=12, help="Parallel I/O workers for Stage 1 scan (default: 12)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini model (default: {DEFAULT_MODEL})")
     parser.add_argument("--write-xmp", action="store_true", help="Write 5-star .xmp sidecars next to winning RAWs")
+    parser.add_argument("--exclude-json", type=Path, default=None, help="Exclude filenames/hashes already picked in a prior selected.json")
     args = parser.parse_args()
 
     if not args.shoot_dir.is_dir():
@@ -745,6 +746,16 @@ def main() -> None:
         print("No supported photos found.", file=sys.stderr)
         sys.exit(1)
     winners = cluster_bursts(photos, burst_window_s=args.burst_window)
+    if args.exclude_json and args.exclude_json.exists():
+        prev = json.loads(args.exclude_json.read_text(encoding="utf-8"))
+        prev_names = {h["filename"] for h in (prev.get("heroes") or [])}
+        prev_hashes = [int(h["dhash"]) for h in (prev.get("heroes") or []) if h.get("dhash")]
+        before_n = len(winners)
+        winners = [
+            m for m in winners
+            if m.filename not in prev_names and not any(hamming_dist(m.dhash, ph) < 10 for ph in prev_hashes)
+        ]
+        print(f"[Stage 1] Excluded {before_n - len(winners)} previously selected moments -> {len(winners)} fresh moments", flush=True)
     candidates = cap_candidates_intelligently(winners, args.max_candidates)
 
     culled = run_contact_sheet_culling(candidates, cache_dir, flow=args.flow, model=args.model)
