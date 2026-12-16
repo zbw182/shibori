@@ -23,10 +23,12 @@ Stages:
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -43,6 +45,17 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 DEFAULT_MODEL = os.environ.get("SHIBORI_MODEL", "gemini-3.8-flash")
+TASTE_PROFILE_PATH = Path(__file__).resolve().parent.parent / "taste_profile.md"
+
+
+def load_taste_profile() -> str:
+    """Load photographer's living taste_profile.md if present."""
+    if TASTE_PROFILE_PATH.is_file():
+        txt = TASTE_PROFILE_PATH.read_text(encoding="utf-8").strip()
+        if txt:
+            return f"\n\nPHOTOGRAPHER PERSONAL TASTE PROFILE (HIGH PRIORITY — FOLLOW CLOSELY):\n{txt}"
+    return ""
+CACHE_SCHEMA_VERSION = 2
 
 RAW_EXTS = {".arw", ".cr3", ".nef", ".raf", ".dng"}
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -258,19 +271,37 @@ def hamming_dist(a: int, b: int) -> int:
 
 
 def compute_technical_metrics(im: Image.Image) -> tuple[float, float, float, float]:
-    """Compute center-weighted sharpness, exposure health, and tonal richness."""
+    """Compute bokeh-aware top-tile sharpness, exposure health, and tonal richness.
+
+    Divides the frame into a 6x6 grid and averages the top 3 sharpest tiles (with a
+    gentle center/upper-subject preference) so tack-sharp f/1.2 portraits with creamy
+    bokeh score on par with deep-DOF f/8 landscapes.
+    """
     w, h = im.size
     scale = 640.0 / max(w, h)
     work = im.resize((max(64, int(w * scale)), max(64, int(h * scale))), Image.Resampling.BILINEAR)
     gray = work.convert("L")
+    lap = gray.filter(LAPLACIAN_KERNEL)
 
-    lap_full = gray.filter(LAPLACIAN_KERNEL)
-    full_var = ImageStat.Stat(lap_full).var[0]
     cw, ch = work.size
-    box = (int(cw * 0.2), int(ch * 0.2), int(cw * 0.8), int(ch * 0.8))
-    lap_center = gray.crop(box).filter(LAPLACIAN_KERNEL)
-    center_var = ImageStat.Stat(lap_center).var[0]
-    sharpness = 0.70 * center_var + 0.30 * full_var
+    grid = 6
+    tw = max(1, cw // grid)
+    th = max(1, ch // grid)
+    tile_scores: list[float] = []
+    for r in range(grid):
+        for c in range(grid):
+            x0, y0 = c * tw, r * th
+            x1 = cw if c == grid - 1 else (c + 1) * tw
+            y1 = ch if r == grid - 1 else (r + 1) * th
+            v = ImageStat.Stat(lap.crop((x0, y0, x1, y1))).var[0]
+            # Slightly upweight inner & upper-middle subject zone (where eyes/faces live)
+            in_subject_zone = (1 <= c <= 4) and (0 <= r <= 4)
+            weight = 1.15 if in_subject_zone else 0.85
+            tile_scores.append(v * weight)
+
+    tile_scores.sort(reverse=True)
+    top_k = max(1, min(3, len(tile_scores)))
+    sharpness = sum(tile_scores[:top_k]) / top_k
 
     hist = gray.histogram()
     total_px = sum(hist) or 1
@@ -290,7 +321,7 @@ def compute_technical_metrics(im: Image.Image) -> tuple[float, float, float, flo
         exp_score *= max(0.4, 1.0 - (pct_black - 0.45) * 1.2)
 
     tonal_richness = min(1.0, std_luma / 65.0)
-    sharp_norm = min(1.0, math.log1p(sharpness) / 7.5)
+    sharp_norm = min(1.0, math.log1p(sharpness) / 8.2)
     tech_score = round(100.0 * (0.58 * sharp_norm + 0.27 * exp_score + 0.15 * tonal_richness), 2)
     return round(sharpness, 1), round(exp_score, 3), round(tonal_richness, 3), tech_score
 
@@ -304,43 +335,108 @@ def parse_exif_dt(dt_str: str, fallback_mtime: float) -> float:
     return fallback_mtime
 
 
+def get_persistent_cache_dir(shoot_dir: Path) -> Path:
+    """Return a stable per-shoot cache directory under ~/.cache/shibori/."""
+    shoot_key = hashlib.sha1(str(shoot_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    cdir = base / "shibori" / f"{shoot_dir.name}_{shoot_key}"
+    cdir.mkdir(parents=True, exist_ok=True)
+    return cdir
+
+
 def scan_shoot(
     shoot_dir: Path,
     cache_dir: Path,
     max_scan: int | None = None,
     workers: int = 12,
+    use_cache: bool = True,
 ) -> list[PhotoMeta]:
-    """Scan all RAW/image files in shoot_dir and compute fast local triage metrics."""
-    files: list[Path] = []
+    """Scan all RAW/image files in shoot_dir with persistent per-shoot metadata caching."""
+    files: list[tuple[Path, int, int]] = []
     for entry in os.scandir(shoot_dir):
         if entry.is_file() and Path(entry.name).suffix.lower() in ALL_EXTS:
-            files.append(Path(entry.path))
-    files.sort(key=lambda p: p.name)
+            st = entry.stat()
+            files.append((Path(entry.path), st.st_size, st.st_mtime_ns))
+    files.sort(key=lambda t: t[0].name)
     total_found = len(files)
     if max_scan and len(files) > max_scan:
         step = len(files) / max_scan
         files = [files[int(i * step)] for i in range(max_scan)]
-    print(f"[Stage 1] Scanning {len(files)} of {total_found} photos in {shoot_dir} ({workers} workers)...", flush=True)
 
     thumbs_dir = cache_dir / "thumbs_420"
     thumbs_dir.mkdir(parents=True, exist_ok=True)
-    t0 = time.time()
+    meta_cache_path = cache_dir / f"meta_v{CACHE_SCHEMA_VERSION}.jsonl"
 
-    def process_one(path: Path) -> PhotoMeta | None:
+    cached: dict[str, dict[str, Any]] = {}
+    if use_cache and meta_cache_path.is_file():
+        for line in meta_cache_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                cached[rec["filename"]] = rec
+            except Exception:
+                continue
+
+    to_scan: list[tuple[Path, int, int]] = []
+    results: list[PhotoMeta] = []
+    cache_hits = 0
+
+    for path, fsize, fmtime in files:
+        rec = cached.get(path.name)
+        thumb_path = thumbs_dir / f"{path.stem}.jpg"
+        if (
+            use_cache
+            and rec is not None
+            and rec.get("size") == fsize
+            and rec.get("mtime_ns") == fmtime
+            and thumb_path.is_file()
+        ):
+            cache_hits += 1
+            results.append(
+                PhotoMeta(
+                    path=str(path),
+                    filename=path.name,
+                    timestamp=float(rec.get("timestamp", 0.0)),
+                    datetime_str=str(rec.get("datetime_str", "")),
+                    orientation=int(rec.get("orientation", 1)),
+                    focal_mm=float(rec.get("focal_mm", 0.0)),
+                    f_number=float(rec.get("f_number", 0.0)),
+                    exposure_s=float(rec.get("exposure_s", 0.0)),
+                    iso=int(rec.get("iso", 0)),
+                    dhash=int(rec.get("dhash", 0)),
+                    sharpness=float(rec.get("sharpness", 0.0)),
+                    exposure_score=float(rec.get("exposure_score", 0.0)),
+                    tonal_richness=float(rec.get("tonal_richness", 0.0)),
+                    tech_score=float(rec.get("tech_score", 0.0)),
+                )
+            )
+        else:
+            to_scan.append((path, fsize, fmtime))
+
+    t0 = time.time()
+    print(
+        f"[Stage 1] {len(files)} of {total_found} photos in {shoot_dir} "
+        f"(cache hits: {cache_hits}, to scan: {len(to_scan)}, workers={workers})...",
+        flush=True,
+    )
+
+    def process_one(item_tuple: tuple[Path, int, int]) -> tuple[PhotoMeta, dict[str, Any]] | None:
+        path, fsize, fmtime = item_tuple
         try:
             meta_dict, im = load_preview_and_meta(path)
             dh = compute_dhash(im)
             sharp, exp_s, tonal, tech = compute_technical_metrics(im)
             dt_str = str(meta_dict.get("datetime") or "")
-            ts = parse_exif_dt(dt_str, path.stat().st_mtime)
+            ts = parse_exif_dt(dt_str, fmtime / 1e9)
 
             thumb_path = thumbs_dir / f"{path.stem}.jpg"
-            if not thumb_path.exists():
+            if not thumb_path.exists() or not use_cache:
                 t_im = im.copy()
                 t_im.thumbnail((420, 420), Image.Resampling.BILINEAR)
                 t_im.save(thumb_path, quality=82)
 
-            return PhotoMeta(
+            pm = PhotoMeta(
                 path=str(path),
                 filename=path.name,
                 timestamp=ts,
@@ -356,26 +452,63 @@ def scan_shoot(
                 tonal_richness=tonal,
                 tech_score=tech,
             )
+            cache_rec = {
+                "filename": path.name,
+                "size": fsize,
+                "mtime_ns": fmtime,
+                "timestamp": ts,
+                "datetime_str": dt_str,
+                "orientation": pm.orientation,
+                "focal_mm": pm.focal_mm,
+                "f_number": pm.f_number,
+                "exposure_s": pm.exposure_s,
+                "iso": pm.iso,
+                "dhash": dh,
+                "sharpness": sharp,
+                "exposure_score": exp_s,
+                "tonal_richness": tonal,
+                "tech_score": tech,
+            }
+            return pm, cache_rec
         except Exception as e:
             print(f"  [warn] skipped {path.name}: {e}", file=sys.stderr)
             return None
 
-    results: list[PhotoMeta] = []
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for i, item in enumerate(ex.map(process_one, files), 1):
-            if item is not None:
-                results.append(item)
-            if i % 100 == 0 or i == len(files):
-                print(f"  scanned {i}/{len(files)} ({time.time() - t0:.1f}s)", flush=True)
+    new_records: list[dict[str, Any]] = []
+    if to_scan:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for i, res in enumerate(ex.map(process_one, to_scan), 1):
+                if res is not None:
+                    pm, rec = res
+                    results.append(pm)
+                    new_records.append(rec)
+                if i % 100 == 0 or i == len(to_scan):
+                    print(f"  scanned {i}/{len(to_scan)} ({time.time() - t0:.1f}s)", flush=True)
+
+    if new_records:
+        for rec in new_records:
+            cached[rec["filename"]] = rec
+        tmp_cache = meta_cache_path.with_suffix(".jsonl.tmp")
+        with open(tmp_cache, "w", encoding="utf-8") as f:
+            for rec in cached.values():
+                f.write(json.dumps(rec) + "\n")
+        tmp_cache.replace(meta_cache_path)
 
     results.sort(key=lambda m: (m.timestamp, m.filename))
     return results
 
 
-def cluster_bursts(photos: list[PhotoMeta], burst_window_s: float = 6.0) -> list[PhotoMeta]:
-    """Group consecutive bursts / near-duplicates and pick the sharpest frame per burst."""
+def cluster_bursts(
+    photos: list[PhotoMeta],
+    burst_window_s: float = 6.0,
+) -> tuple[list[PhotoMeta], dict[int, list[PhotoMeta]]]:
+    """Group consecutive bursts / near-duplicates and pick the sharpest frame per burst.
+
+    Also returns `burst_map` (`burst_id -> all frames in burst`) so shortlisted bursts
+    can be re-opened in Stage 3 to pick the best expression / decisive moment.
+    """
     if not photos:
-        return []
+        return [], {}
     clusters: list[list[PhotoMeta]] = [[photos[0]]]
     for p in photos[1:]:
         prev = clusters[-1][-1]
@@ -388,18 +521,23 @@ def cluster_bursts(photos: list[PhotoMeta], burst_window_s: float = 6.0) -> list
             clusters.append([p])
 
     winners: list[PhotoMeta] = []
+    burst_map: dict[int, list[PhotoMeta]] = {}
     for bid, group in enumerate(clusters):
         best = max(group, key=lambda m: m.tech_score)
         best.burst_id = bid
         best.burst_size = len(group)
+        for member in group:
+            member.burst_id = bid
+            member.burst_size = len(group)
         winners.append(best)
+        burst_map[bid] = group
 
     print(
         f"[Stage 1] Burst clustering: {len(photos)} photos -> {len(winners)} distinct moments "
         f"(eliminated {len(photos) - len(winners)} burst/dup frames)",
         flush=True,
     )
-    return winners
+    return winners, burst_map
 
 
 def cap_candidates_intelligently(winners: list[PhotoMeta], max_candidates: int) -> list[PhotoMeta]:
@@ -430,14 +568,14 @@ def cap_candidates_intelligently(winners: list[PhotoMeta], max_candidates: int) 
 # Stage 2: Contact-Sheet Vision Culling (Gemini Vision, 16 frames/sheet)
 # ---------------------------------------------------------------------------
 
-CULL_SYSTEM_PROMPT = """You are a senior Magnum Photos / editorial film photo editor culling a shoot contact sheet.
+CULL_SYSTEM_PROMPT = """You are a senior Magnum Photos / editorial portrait & travel photo editor culling a shoot contact sheet.
 You are shown a labeled 4x4 contact sheet where each tile has an integer ID `[0]`..`[15]`, filename, focal/aperture, and burst count `xN` (higher `xN` means the photographer intentionally worked that moment).
 
 For EVERY tile ID on the sheet, evaluate its editorial keeper potential (1.0 - 10.0) and tag its genre (`portrait`, `street`, `landscape`, `night`, `architecture`, `detail`, `skip`):
-- 8.5 - 10.0: Standout hero frame — compelling light/atmosphere, strong composition, genuine emotion/story, high editorial grading potential.
+- 8.5 - 10.0: Standout hero frame — compelling light/atmosphere, strong composition, genuine emotion/story, high editorial grading potential. For portraits, the subject/model MUST look genuinely great (flattering angle, natural confident expression, open eyes, flattering facial light).
 - 7.0 - 8.4: Strong keeper — solid light and framing, worth high-res review.
-- 5.0 - 6.9: Mediocre snapshot — flat light, cluttered background, awkward framing, or ordinary subject.
-- 1.0 - 4.9: Reject (`skip`) — accidental shot, blurry, backs of heads, messy food/table snap, uninspiring wall/floor, or redundant angle.
+- 5.0 - 6.9: Mediocre snapshot — flat light, cluttered background, awkward framing, ordinary subject, OR a portrait where the model's expression/pose/face angle is awkward or unflattering (even if the bokeh is nice).
+- 1.0 - 4.9: Reject (`skip`) — accidental shot, blurry, backs of heads (unless dramatic silhouette/story), messy food/table snap, uninspiring wall/floor, closed eyes/bad expression, or redundant angle.
 
 BE SELECTIVE AND CRITICAL. Most frames in a real shoot are 4-6. Only give 8.0+ to genuinely special frames.
 Return ONLY valid JSON:
@@ -495,6 +633,80 @@ def call_gemini_json(
     return {}
 
 
+def extract_subject_zoom_inset(im: Image.Image, inset_size: int = 190) -> Image.Image:
+    """Crop a native 1:1 patch around the subject's face/eyes in the upper-center zone.
+
+    Combines Laplacian sharpness with a fast YCbCr skin-tone chrominance mask so the
+    crop locks onto faces instead of high-frequency branches, signs, or specular bokeh.
+    """
+    w, h = im.size
+    if min(w, h) < inset_size:
+        return im.resize((inset_size, inset_size), Image.Resampling.LANCZOS)
+
+    scale = 360.0 / max(w, h)
+    small = im.resize((max(48, int(w * scale)), max(48, int(h * scale))), Image.Resampling.BILINEAR)
+    sw, sh = small.size
+    lap = small.convert("L").filter(LAPLACIAN_KERNEL)
+    ycbcr = small.convert("YCbCr")
+    y_ch, cb_ch, cr_ch = ycbcr.split()
+    y_bytes, cb_bytes, cr_bytes = y_ch.tobytes(), cb_ch.tobytes(), cr_ch.tobytes()
+
+    # Build binary skin-tone probability map (covers broad lighting & skin tones)
+    skin_bytes = bytes(
+        255 if (y > 35 and 77 <= cb <= 129 and 132 <= cr <= 176) else 0
+        for y, cb, cr in zip(y_bytes, cb_bytes, cr_bytes)
+    )
+    skin_im = Image.frombytes("L", (sw, sh), skin_bytes)
+
+    grid = 8
+    tw = max(1, sw // grid)
+    th = max(1, sh // grid)
+    best_skin_score = -1.0
+    best_skin_xy: tuple[int, int] | None = None
+    best_sharp_score = -1.0
+    best_sharp_xy = (w // 2, int(h * 0.34))
+
+    for r in range(grid):
+        cy_frac = (r + 0.5) / grid
+        if not (0.10 <= cy_frac <= 0.58):
+            continue
+        for c in range(grid):
+            cx_frac = (c + 0.5) / grid
+            if not (0.15 <= cx_frac <= 0.85):
+                continue
+            x0, y0 = c * tw, r * th
+            x1 = sw if c == grid - 1 else (c + 1) * tw
+            y1 = sh if r == grid - 1 else (r + 1) * th
+            box = (x0, y0, x1, y1)
+            sharp_v = ImageStat.Stat(lap.crop(box)).var[0]
+            skin_frac = ImageStat.Stat(skin_im.crop(box)).mean[0] / 255.0
+            prior = 1.0 - 0.30 * abs(cx_frac - 0.5) - 0.35 * abs(cy_frac - 0.30)
+
+            s_score = sharp_v * prior
+            if s_score > best_sharp_score:
+                best_sharp_score = s_score
+                best_sharp_xy = (int(cx_frac * w), int(cy_frac * h))
+
+            # Prefer tiles that clearly contain a face/skin AND crisp eye/feature detail
+            if skin_frac >= 0.06:
+                face_score = (min(skin_frac, 0.55) ** 1.2) * math.log1p(sharp_v) * prior
+                if face_score > best_skin_score:
+                    best_skin_score = face_score
+                    best_skin_xy = (int(cx_frac * w), int(cy_frac * h))
+
+    best_cx, best_cy = best_skin_xy if best_skin_xy is not None else best_sharp_xy
+
+    # Crop a native patch sized to comfortably frame a full face + eyes
+    crop_side = min(min(w, h), max(inset_size, int(min(w, h) * 0.28)))
+    half = crop_side // 2
+    x0 = max(0, min(w - crop_side, best_cx - half))
+    y0 = max(0, min(h - crop_side, best_cy - half))
+    patch = im.crop((x0, y0, x0 + crop_side, y0 + crop_side))
+    if patch.size != (inset_size, inset_size):
+        patch = patch.resize((inset_size, inset_size), Image.Resampling.LANCZOS)
+    return patch
+
+
 def build_contact_sheet(
     items: list[PhotoMeta],
     thumbs_dir: Path,
@@ -503,6 +715,8 @@ def build_contact_sheet(
     tile_w: int = 420,
     tile_h: int = 315,
     high_res: bool = False,
+    portrait_zoom: bool = False,
+    custom_labels: list[str] | None = None,
 ) -> Path:
     rows = max(1, math.ceil(len(items) / cols))
     bar_h = 28
@@ -513,15 +727,35 @@ def build_contact_sheet(
         else:
             t_path = thumbs_dir / f"{Path(m.path).stem}.jpg"
             im = Image.open(t_path).convert("RGB") if t_path.exists() else load_preview_and_meta(Path(m.path))[1]
-        im.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS if high_res else Image.Resampling.BILINEAR)
+
+        inset: Image.Image | None = None
+        if high_res and portrait_zoom and m.genre in ("portrait", "street"):
+            inset_sz = max(140, min(200, tile_h // 3))
+            inset = extract_subject_zoom_inset(im, inset_size=inset_sz)
+
+        im_fit = im.copy()
+        im_fit.thumbnail((tile_w, tile_h), Image.Resampling.LANCZOS if high_res else Image.Resampling.BILINEAR)
         tile = Image.new("RGB", (tile_w, tile_h + bar_h), (22, 22, 22))
-        tile.paste(im, ((tile_w - im.width) // 2, (tile_h - im.height) // 2))
+        tile.paste(im_fit, ((tile_w - im_fit.width) // 2, (tile_h - im_fit.height) // 2))
+
         draw = ImageDraw.Draw(tile)
+        if inset is not None:
+            pad = 6
+            ix = tile_w - inset.width - pad
+            iy = tile_h - inset.height - pad
+            draw.rectangle([ix - 2, iy - 2, ix + inset.width + 1, iy + inset.height + 1], outline=(245, 215, 110), width=2)
+            tile.paste(inset, (ix, iy))
+            draw.rectangle([ix, iy, ix + 44, iy + 15], fill=(10, 10, 10))
+            draw.text((ix + 4, iy + 2), "1:1", fill=(245, 215, 110))
+
         draw.rectangle([0, tile_h, tile_w, tile_h + bar_h], fill=(10, 10, 10))
-        exif_tag = f"{int(m.focal_mm)}mm f/{m.f_number}" if m.focal_mm else ""
-        burst_tag = f" x{m.burst_size}" if m.burst_size > 1 else ""
-        label = f"[{i}] {Path(m.filename).stem} {exif_tag}{burst_tag}"
-        draw.text((8, tile_h + 7), label[:52], fill=(245, 245, 245))
+        if custom_labels and i < len(custom_labels):
+            label = custom_labels[i]
+        else:
+            exif_tag = f"{int(m.focal_mm)}mm f/{m.f_number}" if m.focal_mm else ""
+            burst_tag = f" x{m.burst_size}" if m.burst_size > 1 else ""
+            label = f"[{i}] {Path(m.filename).stem} {exif_tag}{burst_tag}"
+        draw.text((8, tile_h + 7), label[:64], fill=(245, 245, 245))
         r, c = divmod(i, cols)
         sheet.paste(tile, (c * tile_w, r * (tile_h + bar_h)))
     sheet.save(out_path, quality=88)
@@ -531,11 +765,12 @@ def build_contact_sheet(
 def run_contact_sheet_culling(
     candidates: list[PhotoMeta],
     cache_dir: Path,
+    work_dir: Path,
     flow: str,
     model: str,
 ) -> list[PhotoMeta]:
     thumbs_dir = cache_dir / "thumbs_420"
-    sheets_dir = cache_dir / "cull_sheets"
+    sheets_dir = work_dir / "cull_sheets"
     sheets_dir.mkdir(parents=True, exist_ok=True)
 
     chunks = [candidates[i : i + 16] for i in range(0, len(candidates), 16)]
@@ -556,7 +791,7 @@ def run_contact_sheet_culling(
             {"text": f"Contact sheet {idx + 1}/{len(chunks)} containing {len(chunk)} frames ([0]..[{len(chunk)-1}]).{flow_hint}"},
             {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
         ]
-        res = call_gemini_json(CULL_SYSTEM_PROMPT, user_parts, model=model, thinking_level="LOW")
+        res = call_gemini_json(CULL_SYSTEM_PROMPT + load_taste_profile(), user_parts, model=model, thinking_level="LOW")
         for f_item in res.get("frames") or []:
             fid = int(f_item.get("id", -1))
             if 0 <= fid < len(chunk):
@@ -564,7 +799,7 @@ def run_contact_sheet_culling(
                 chunk[fid].genre = str(f_item.get("genre") or "other").lower()
                 chunk[fid].cull_note = str(f_item.get("note") or "")
 
-    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+    with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as ex:
         list(ex.map(cull_sheet, enumerate(chunks)))
 
     candidates.sort(key=lambda m: (m.cull_score, m.tech_score), reverse=True)
@@ -572,22 +807,156 @@ def run_contact_sheet_culling(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3: High-Res Hero Verification & Diversity-Aware Selection
+# Stage 2.5: Burst Re-Opening (Pick Most Flattering / Decisive Frame in Burst)
 # ---------------------------------------------------------------------------
 
-HERO_SYSTEM_PROMPT = """You are a senior Magnum / Leica editorial photo editor making final hero selections from a high-resolution 2x2 inspection sheet.
+BURST_PICK_SYSTEM_PROMPT = """You are a senior portrait & editorial photo editor choosing the SINGLE BEST frame from a rapid burst of the same moment.
+Each tile `[0]`..`[k]` is a different take from the same burst. Portrait/street tiles include a yellow-bordered `1:1` native-resolution zoom inset in the bottom-right corner so you can inspect eyes, focus, and micro-expressions directly.
+
+Selection priority:
+1. **If a person/model is the subject (PORTRAIT PRIORITY):** Pick the frame where the model looks **MOST FLATTERING & MAGNETIC** — the one they would genuinely love as their profile/magazine photo:
+   - Natural, relaxed, confident, or charming expression (NEVER mid-speech, tense mouth, awkward smirk, or blank/vacant stare)
+   - Both eyes fully open, expressive, and tack-sharp with catchlights (REJECT half-blinks, squinting, or soft eyes)
+   - Most flattering facial angle, jawline, neck, and posture/hand placement
+   - Clean hair (not slashing awkwardly across eyes/mouth) and cleanest light on the face
+2. **If street/action/landscape:** Pick the sharpest decisive moment, best stride/gesture timing, and cleanest subject separation from background clutter.
+
+Return ONLY valid JSON:
+{
+  "best_id": 0,
+  "reason": "short 8-14 word reason why this take beats the others"
+}"""
+
+
+def pick_burst_representatives(members: list[PhotoMeta], max_frames: int = 6) -> list[PhotoMeta]:
+    """Select up to max_frames from a burst spanning timeline + sharpest takes."""
+    if len(members) <= max_frames:
+        return list(members)
+    ordered = sorted(members, key=lambda m: (m.timestamp, m.filename))
+    # Always include the sharpest frame + evenly spaced takes across the burst timeline
+    best_sharp = max(ordered, key=lambda m: m.tech_score)
+    chosen: list[PhotoMeta] = []
+    step = (len(ordered) - 1) / (max_frames - 1)
+    for i in range(max_frames):
+        cand = ordered[round(i * step)]
+        if cand not in chosen:
+            chosen.append(cand)
+    if best_sharp not in chosen:
+        chosen[-1] = best_sharp
+    chosen.sort(key=lambda m: (m.timestamp, m.filename))
+    return chosen
+
+
+def reopen_shortlisted_bursts(
+    shortlist: list[PhotoMeta],
+    burst_map: dict[int, list[PhotoMeta]],
+    cache_dir: Path,
+    work_dir: Path,
+    model: str,
+) -> list[PhotoMeta]:
+    """Re-open shortlisted bursts (>1 frame) so Vision picks the best expression/moment."""
+    to_reopen = [
+        (idx, m) for idx, m in enumerate(shortlist)
+        if m.burst_id in burst_map and len(burst_map[m.burst_id]) > 1
+    ]
+    if not to_reopen:
+        return shortlist
+
+    sheets_dir = work_dir / "burst_sheets"
+    sheets_dir.mkdir(parents=True, exist_ok=True)
+    print(
+        f"[Stage 2.5] Re-opening {len(to_reopen)} shortlisted burst(s) to pick best expression/timing...",
+        flush=True,
+    )
+
+    updated = list(shortlist)
+    swaps = 0
+
+    def inspect_burst(item: tuple[int, PhotoMeta]) -> tuple[int, PhotoMeta, str]:
+        s_idx, winner = item
+        reps = pick_burst_representatives(burst_map[winner.burst_id], max_frames=6)
+        if len(reps) <= 1:
+            return s_idx, winner, ""
+        # Propagate genre so portrait_zoom triggers on portrait/street bursts
+        for r in reps:
+            r.genre = winner.genre
+        cols = 2 if len(reps) <= 4 else 3
+        sheet_path = sheets_dir / f"burst_{winner.burst_id:04d}.jpg"
+        build_contact_sheet(
+            reps,
+            cache_dir / "thumbs_420",
+            sheet_path,
+            cols=cols,
+            tile_w=720,
+            tile_h=540,
+            high_res=True,
+            portrait_zoom=(winner.genre in ("portrait", "street")),
+        )
+        b64 = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
+        meta_lines = [
+            f"[{i}] {m.filename} | t={m.datetime_str} | tech={m.tech_score}"
+            for i, m in enumerate(reps)
+        ]
+        user_parts = [
+            {
+                "text": (
+                    f"Burst comparison ({len(reps)} takes from a {winner.burst_size}-shot {winner.genre} burst):\n"
+                    + "\n".join(meta_lines)
+                )
+            },
+            {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
+        ]
+        try:
+            res = call_gemini_json(BURST_PICK_SYSTEM_PROMPT + load_taste_profile(), user_parts, model=model, thinking_level="LOW")
+            best_id = int(res.get("best_id", -1))
+            reason = str(res.get("reason") or "")
+            if 0 <= best_id < len(reps):
+                picked = reps[best_id]
+                picked.cull_score = winner.cull_score
+                picked.genre = winner.genre
+                picked.cull_note = winner.cull_note
+                return s_idx, picked, reason
+        except Exception as e:
+            print(f"  [warn] burst reopen failed for {winner.filename}: {e}", file=sys.stderr)
+        return s_idx, winner, ""
+
+    with ThreadPoolExecutor(max_workers=min(4, len(to_reopen))) as ex:
+        for s_idx, picked, reason in ex.map(inspect_burst, to_reopen):
+            old_name = updated[s_idx].filename
+            if picked.filename != old_name:
+                swaps += 1
+                print(f"  [burst swap] {old_name} -> {picked.filename} ({reason})", flush=True)
+            updated[s_idx] = picked
+
+    print(f"[Stage 2.5] Burst re-opening complete ({swaps}/{len(to_reopen)} upgraded to better take).", flush=True)
+    return updated
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: High-Res Hero Verification & Portrait-Flattering Scoring
+# ---------------------------------------------------------------------------
+
+HERO_SYSTEM_PROMPT = """You are a senior Magnum / Vogue editorial portrait & travel photo editor making final hero selections from a high-resolution 2x2 inspection sheet.
+Portrait & street tiles include a yellow-bordered `1:1` native-resolution zoom inset in the bottom-right corner so you can inspect eye sharpness, catchlights, and facial expressions directly.
+
 Inspect EVERY frame `[0]`..`[k]` closely for micro-flaws that thumbnails hide:
 - Missed focus / soft eyes or face on portraits
-- Closed eyes, mid-blink, awkward mid-speech expression, unflattering pose
+- Closed eyes, half-blink, squinting, awkward mid-speech mouth, tense/uncomfortable expression, unflattering chin/neck angle, or messy hair slashing across the eyes/face
+- Harsh unflattering shadows on the face (raccoon eyes, muddy skin cast, blown forehead)
 - Distracting poles/trash/people cutting through the subject
-- Blown-out highlights on faces or completely unrecoverable flat light
 
-Score each frame 1.0-10.0 on 5 dimensions:
+Score each frame 1.0-10.0 on these dimensions:
 1. `composition`: framing, balance, leading lines, negative space, decisive geometry
 2. `lighting_and_mood`: quality of light, atmosphere, rim light, mist, neon, golden hour
 3. `story_and_emotion`: human connection, candid timing, narrative pull
-4. `technical_execution`: true sharpness on subject, clean focus, salvageable exposure
+4. `technical_execution`: true sharpness on subject/eyes, clean focus, salvageable exposure
 5. `grading_potential`: how dramatically this frame will shine with editorial film color grading
+6. `subject_flattery` (REQUIRED whenever a person/model is the primary subject; set to null ONLY for pure landscapes/architecture with no featured person):
+   - Ask: **Does the model genuinely look GREAT here — would they be thrilled to share this photo of themselves?**
+   - 9.0-10.0: Magnetic, effortlessly flattering angle/jawline, radiant/relaxed/confident expression, open expressive eyes with catchlights, flattering light on skin, graceful posture & hands.
+   - 7.5-8.9: Good, natural, flattering look with minor imperfections.
+   - 5.0-7.4: Slightly awkward expression, tense smile, flat/unflattering facial angle, slight squint, or unappealing facial shadows.
+   - 1.0-4.9: Unflattering — mid-blink, mid-talk, double chin, harsh face shadow, stray hair blocking eye, or awkward pose. Be STRICT here even if the background bokeh is gorgeous!
 
 Return ONLY valid JSON:
 {
@@ -599,7 +968,8 @@ Return ONLY valid JSON:
         "lighting_and_mood": 8.8,
         "story_and_emotion": 8.2,
         "technical_execution": 8.5,
-        "grading_potential": 9.0
+        "grading_potential": 9.0,
+        "subject_flattery": 8.9
       },
       "micro_flaws": ["optional concise flaw if any"],
       "verdict": "1 crisp sentence explaining why this is or isn't a hero keeper"
@@ -611,10 +981,11 @@ Return ONLY valid JSON:
 def run_hero_verification(
     shortlist: list[PhotoMeta],
     cache_dir: Path,
+    work_dir: Path,
     model: str,
 ) -> list[PhotoMeta]:
-    """High-res 2x2 inspection (820px/tile) on shortlisted finalists."""
-    sheets_dir = cache_dir / "hero_sheets"
+    """High-res 2x2 inspection (820px/tile + 1:1 subject insets) on shortlisted finalists."""
+    sheets_dir = work_dir / "hero_sheets"
     sheets_dir.mkdir(parents=True, exist_ok=True)
     chunks = [shortlist[i : i + 4] for i in range(0, len(shortlist), 4)]
     print(f"[Stage 3] High-res hero verification on {len(shortlist)} finalists ({len(chunks)} 2x2 sheets)...", flush=True)
@@ -622,17 +993,26 @@ def run_hero_verification(
     def inspect_chunk(args_tuple: tuple[int, list[PhotoMeta]]) -> None:
         idx, chunk = args_tuple
         sheet_path = sheets_dir / f"hero_{idx:02d}.jpg"
-        build_contact_sheet(chunk, cache_dir / "thumbs_420", sheet_path, cols=2, tile_w=820, tile_h=620, high_res=True)
+        build_contact_sheet(
+            chunk,
+            cache_dir / "thumbs_420",
+            sheet_path,
+            cols=2,
+            tile_w=820,
+            tile_h=620,
+            high_res=True,
+            portrait_zoom=True,
+        )
         b64 = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
         meta_lines = [
-            f"[{i}] {m.filename} | {int(m.focal_mm)}mm f/{m.f_number} ISO {m.iso} | burst x{m.burst_size} | tech={m.tech_score}"
+            f"[{i}] {m.filename} [{m.genre}] | {int(m.focal_mm)}mm f/{m.f_number} ISO {m.iso} | burst x{m.burst_size} | tech={m.tech_score}"
             for i, m in enumerate(chunk)
         ]
         user_parts = [
             {"text": "High-res 2x2 finalist inspection sheet:\n" + "\n".join(meta_lines)},
             {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
         ]
-        res = call_gemini_json(HERO_SYSTEM_PROMPT, user_parts, model=model, thinking_level="MEDIUM")
+        res = call_gemini_json(HERO_SYSTEM_PROMPT + load_taste_profile(), user_parts, model=model, thinking_level="MEDIUM")
         for f_item in res.get("frames") or []:
             fid = int(f_item.get("id", -1))
             if 0 <= fid < len(chunk):
@@ -640,13 +1020,39 @@ def run_hero_verification(
                 dims = {k: round(float(v), 2) for k, v in sc.items() if isinstance(v, (int, float))}
                 chunk[fid].hero_scores = dims
                 if dims:
-                    avg = (
-                        0.24 * dims.get("composition", 7.0)
-                        + 0.24 * dims.get("lighting_and_mood", 7.0)
-                        + 0.20 * dims.get("story_and_emotion", 7.0)
-                        + 0.14 * dims.get("technical_execution", 7.0)
-                        + 0.18 * dims.get("grading_potential", 7.0)
-                    )
+                    flattery = dims.get("subject_flattery")
+                    is_portrait = chunk[fid].genre == "portrait"
+                    if flattery is not None and is_portrait:
+                        # For portraits, how good the model looks is the #1 weighted signal (30%)
+                        avg = (
+                            0.30 * flattery
+                            + 0.18 * dims.get("composition", 7.0)
+                            + 0.18 * dims.get("lighting_and_mood", 7.0)
+                            + 0.14 * dims.get("story_and_emotion", 7.0)
+                            + 0.10 * dims.get("technical_execution", 7.0)
+                            + 0.10 * dims.get("grading_potential", 7.0)
+                        )
+                        # Hard gate: an unflattering model photo cannot be rescued by nice bokeh
+                        if flattery < 6.8:
+                            avg = min(avg, flattery + 0.45)
+                    elif flattery is not None:
+                        # Candid street/travel with a featured person: moderate flattery weight (15%)
+                        avg = (
+                            0.15 * flattery
+                            + 0.22 * dims.get("composition", 7.0)
+                            + 0.22 * dims.get("lighting_and_mood", 7.0)
+                            + 0.16 * dims.get("story_and_emotion", 7.0)
+                            + 0.12 * dims.get("technical_execution", 7.0)
+                            + 0.13 * dims.get("grading_potential", 7.0)
+                        )
+                    else:
+                        avg = (
+                            0.24 * dims.get("composition", 7.0)
+                            + 0.24 * dims.get("lighting_and_mood", 7.0)
+                            + 0.20 * dims.get("story_and_emotion", 7.0)
+                            + 0.14 * dims.get("technical_execution", 7.0)
+                            + 0.18 * dims.get("grading_potential", 7.0)
+                        )
                     chunk[fid].hero_total = round(avg, 2)
                 chunk[fid].micro_flaws = [str(x) for x in (f_item.get("micro_flaws") or [])]
                 chunk[fid].hero_verdict = str(f_item.get("verdict") or "")
@@ -655,6 +1061,117 @@ def run_hero_verification(
         list(ex.map(inspect_chunk, enumerate(chunks)))
 
     return shortlist
+
+
+# ---------------------------------------------------------------------------
+# Stage 3.5: Set-Level Curator (Eliminates Near-Duplicates & Balances Set)
+# ---------------------------------------------------------------------------
+
+SET_CURATOR_SYSTEM_PROMPT = """You are a senior magazine photo editor making the FINAL set selection from a contact sheet of verified finalists.
+Your job is to choose the exact target number of heroes (`top_n`) that form the strongest, most cohesive, **100% non-redundant** set.
+
+CRITICAL RULES:
+1. **ZERO NEAR-DUPLICATES:** Never pick two photos of the same person in the same outfit at the same location/scene (even if taken 5-30 minutes apart, at different focal lengths, or portrait vs landscape). When two finalists are from the same scene/outfit, pick ONLY the single strongest one — and for portraits, ALWAYS prefer the one where the model looks better (`subject_flattery`).
+2. **Respect editorial quality:** Favor higher `hero` scores and higher `flat` (model flattery) scores on portraits. Never drop a 9.0+ standout just for forced variety, but DO swap out weaker duplicates for strong distinct moments.
+3. **Respect the requested flow** (`all`, `portraits`, or `landscapes`) and balance lighting moods, locations, and focal lengths across the set.
+
+Return ONLY valid JSON:
+{
+  "selected_ids": [0, 2, 5, ...],
+  "dropped_duplicates": ["optional short note on any near-duplicate pair resolved"]
+}"""
+
+
+def curate_final_set(
+    finalists: list[PhotoMeta],
+    top_n: int,
+    flow: str,
+    cache_dir: Path,
+    work_dir: Path,
+    model: str,
+) -> list[PhotoMeta]:
+    """1-call set-level Vision curator over all verified finalists, with deterministic fallback."""
+    pool = [m for m in finalists if m.hero_total > 0 and m.genre != "skip"]
+    if flow == "portraits":
+        p_pool = [m for m in pool if m.genre == "portrait"]
+        if len(p_pool) >= top_n:
+            pool = p_pool
+    elif flow == "landscapes":
+        l_pool = [m for m in pool if m.genre in ("landscape", "street", "architecture", "night")]
+        if len(l_pool) >= top_n:
+            pool = l_pool
+
+    pool.sort(key=lambda m: m.hero_total, reverse=True)
+    if len(pool) <= top_n:
+        return pool
+
+    # Cap review sheet at 25 finalists max so tiles remain crisp
+    review_pool = pool[:25]
+    cols = 4 if len(review_pool) <= 16 else 5
+    sheet_path = work_dir / "finalist_set_sheet.jpg"
+    labels = []
+    meta_lines = []
+    for i, m in enumerate(review_pool):
+        fl = m.hero_scores.get("subject_flattery")
+        fl_tag = f" fl={fl:.1f}" if fl is not None else ""
+        labels.append(f"[{i}] {Path(m.filename).stem} {m.hero_total:.2f}{fl_tag}")
+        flaw_txt = f" | flaws: {', '.join(m.micro_flaws)}" if m.micro_flaws else ""
+        meta_lines.append(
+            f"[{i}] {m.filename} [{m.genre}] hero={m.hero_total:.2f}{fl_tag} | {m.datetime_str} | {int(m.focal_mm)}mm f/{m.f_number}{flaw_txt}"
+        )
+
+    build_contact_sheet(
+        review_pool,
+        cache_dir / "thumbs_420",
+        sheet_path,
+        cols=cols,
+        tile_w=420,
+        tile_h=315,
+        high_res=False,
+        custom_labels=labels,
+    )
+    print(f"[Stage 3.5] Set-level curation over {len(review_pool)} finalists -> picking {top_n} non-redundant heroes...", flush=True)
+
+    try:
+        b64 = base64.b64encode(sheet_path.read_bytes()).decode("ascii")
+        user_parts = [
+            {
+                "text": (
+                    f"Select exactly {top_n} non-redundant hero IDs from these {len(review_pool)} finalists "
+                    f"(flow='{flow}'):\n" + "\n".join(meta_lines)
+                )
+            },
+            {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
+        ]
+        res = call_gemini_json(SET_CURATOR_SYSTEM_PROMPT + load_taste_profile(), user_parts, model=model, thinking_level="MEDIUM")
+        raw_ids = res.get("selected_ids") or []
+        seen: set[int] = set()
+        chosen: list[PhotoMeta] = []
+        for rid in raw_ids:
+            idx = int(rid)
+            if 0 <= idx < len(review_pool) and idx not in seen:
+                seen.add(idx)
+                chosen.append(review_pool[idx])
+                if len(chosen) == top_n:
+                    break
+
+        for note in res.get("dropped_duplicates") or []:
+            print(f"  [set dedup] {note}", flush=True)
+
+        # Top up cleanly if the model returned fewer than top_n
+        if len(chosen) < top_n:
+            fallback = select_diverse_heroes(
+                [m for m in pool if m not in chosen],
+                top_n=top_n - len(chosen),
+                flow=flow,
+            )
+            chosen.extend(fallback)
+
+        chosen.sort(key=lambda m: m.hero_total, reverse=True)
+        return chosen[:top_n]
+    except Exception as e:
+        print(f"  [warn] set-level curation failed ({e}); falling back to deterministic MMR.", flush=True)
+        return select_diverse_heroes(pool, top_n=top_n, flow=flow)
 
 
 def select_diverse_heroes(finalists: list[PhotoMeta], top_n: int, flow: str) -> list[PhotoMeta]:
@@ -699,8 +1216,23 @@ def select_diverse_heroes(finalists: list[PhotoMeta], top_n: int, flow: str) -> 
 
 
 def write_xmp_rating(raw_path: Path, rating: int) -> Path:
-    """Write minimal non-destructive Adobe XMP sidecar with star rating (Lightroom / koma compatible)."""
+    """Write or safely merge Adobe XMP sidecar star rating without wiping existing edits."""
     xmp_path = raw_path.with_suffix(".xmp")
+    if xmp_path.is_file():
+        existing = xmp_path.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r'xmp:Rating="[^"]*"', existing):
+            updated = re.sub(r'xmp:Rating="[^"]*"', f'xmp:Rating="{rating}"', existing, count=1)
+        elif "<rdf:Description" in existing:
+            updated = existing.replace(
+                "<rdf:Description",
+                f'<rdf:Description xmp:Rating="{rating}"',
+                1,
+            )
+        else:
+            updated = existing
+        xmp_path.write_text(updated, encoding="utf-8")
+        return xmp_path
+
     xml = f"""<x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about=""
@@ -723,12 +1255,14 @@ def main() -> None:
     parser.add_argument("--top", type=int, default=8, help="Number of hero photos to select (default: 8)")
     parser.add_argument("--flow", choices=["all", "portraits", "landscapes"], default="all")
     parser.add_argument("--max-scan", type=int, default=None, help="Optional cap on total files scanned")
-    parser.add_argument("--max-candidates", type=int, default=96, help="Max burst winners sent to Stage 2 culling (default: 96)")
+    parser.add_argument("--max-candidates", type=int, default=256, help="Max burst winners sent to Stage 2 culling (default: 256)")
     parser.add_argument("--burst-window", type=float, default=6.0, help="Seconds window for burst grouping (default: 6.0)")
     parser.add_argument("--workers", type=int, default=12, help="Parallel I/O workers for Stage 1 scan (default: 12)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini model (default: {DEFAULT_MODEL})")
     parser.add_argument("--write-xmp", action="store_true", help="Write 5-star .xmp sidecars next to winning RAWs")
     parser.add_argument("--exclude-json", type=Path, default=None, help="Exclude filenames/hashes already picked in a prior selected.json")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass persistent Stage 1 scan cache")
+    parser.add_argument("--no-burst-reopen", action="store_true", help="Skip Stage 2.5 burst re-opening")
     args = parser.parse_args()
 
     if not args.shoot_dir.is_dir():
@@ -737,15 +1271,23 @@ def main() -> None:
 
     t_start = time.time()
     out_dir = args.out_dir.resolve()
-    cache_dir = out_dir / "cache"
+    work_dir = out_dir / "cache"
+    cache_dir = work_dir if args.no_cache else get_persistent_cache_dir(args.shoot_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    photos = scan_shoot(args.shoot_dir, cache_dir, max_scan=args.max_scan, workers=args.workers)
+    photos = scan_shoot(
+        args.shoot_dir,
+        cache_dir,
+        max_scan=args.max_scan,
+        workers=args.workers,
+        use_cache=not args.no_cache,
+    )
     if not photos:
         print("No supported photos found.", file=sys.stderr)
         sys.exit(1)
-    winners = cluster_bursts(photos, burst_window_s=args.burst_window)
+    winners, burst_map = cluster_bursts(photos, burst_window_s=args.burst_window)
     if args.exclude_json and args.exclude_json.exists():
         prev = json.loads(args.exclude_json.read_text(encoding="utf-8"))
         prev_names = {h["filename"] for h in (prev.get("heroes") or [])}
@@ -758,12 +1300,15 @@ def main() -> None:
         print(f"[Stage 1] Excluded {before_n - len(winners)} previously selected moments -> {len(winners)} fresh moments", flush=True)
     candidates = cap_candidates_intelligently(winners, args.max_candidates)
 
-    culled = run_contact_sheet_culling(candidates, cache_dir, flow=args.flow, model=args.model)
-    shortlist_n = min(len(culled), max(args.top * 2, 12))
+    culled = run_contact_sheet_culling(candidates, cache_dir, work_dir, flow=args.flow, model=args.model)
+    shortlist_n = min(len(culled), max(args.top * 2, 16))
     shortlist = [m for m in culled if m.genre != "skip"][:shortlist_n]
 
-    verified = run_hero_verification(shortlist, cache_dir, model=args.model)
-    heroes = select_diverse_heroes(verified, top_n=args.top, flow=args.flow)
+    if not args.no_burst_reopen:
+        shortlist = reopen_shortlisted_bursts(shortlist, burst_map, cache_dir, work_dir, model=args.model)
+
+    verified = run_hero_verification(shortlist, cache_dir, work_dir, model=args.model)
+    heroes = curate_final_set(verified, top_n=args.top, flow=args.flow, cache_dir=cache_dir, work_dir=work_dir, model=args.model)
 
     hero_sheet = out_dir / "heroes_contact_sheet.jpg"
     cols = min(4, max(2, math.ceil(math.sqrt(len(heroes)))))
@@ -792,9 +1337,11 @@ def main() -> None:
     print(f"\n=== SELECTED TOP {len(heroes)} HEROES ({report['elapsed_seconds']}s) ===", flush=True)
     for rank, h in enumerate(heroes, 1):
         flaw_str = f" | flaws: {', '.join(h.micro_flaws)}" if h.micro_flaws else ""
+        fl = h.hero_scores.get("subject_flattery")
+        fl_str = f", flat={fl:.1f}" if fl is not None else ""
         print(
             f"  #{rank} {h.filename} [{h.genre}] hero={h.hero_total:.2f}/10 "
-            f"(cull={h.cull_score}, tech={h.tech_score}, burst=x{h.burst_size}) — {h.hero_verdict}{flaw_str}",
+            f"(cull={h.cull_score}{fl_str}, tech={h.tech_score}, burst=x{h.burst_size}) — {h.hero_verdict}{flaw_str}",
             flush=True,
         )
 
