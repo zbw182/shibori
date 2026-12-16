@@ -2,14 +2,24 @@
 
 This profile is automatically injected into `shibori` Stage 2 (cull), Stage 2.5 (burst re-opening), Stage 3 (hero verification), and Stage 4 (set curation).
 
-## What This Photographer Loves (Actively Reward)
-- **Candid > Posed (Primary Portrait Rule):** Strongly prefer **candid, unposed, in-motion portraits** over traditional posed/camera-staring portraits! A standout posed portrait is still welcome occasionally if it's exceptional (`DSC07335`), but candid energy should win by default.
-- **Mysterious Travel-Muse Gestures & Movement:** Actively reward faces turned away, **upward gaze toward architecture/light**, over-the-shoulder turns (`DSC07342`, `DSC07345`), **twirling/spinning**, mid-stride walking with flowing clothing (`DSC07348–07352`), casual hand-to-hair/headscarf gestures, and slow-shutter crowd motion around a still subject (`DSC09911`).
-- **Generous Environmental Headroom (45–60% of frame):** Love cinema-still vertical framing where the subject sits in the lower third/center and lets lush architecture, ivy, alleys, and sunlit upper facades breathe above them — NOT tight cropped headshots!
-- **Set Variety Within a Location:** When a shoot has both a classic portrait and expressive candid/movement frames, lead with the candid/movement shots and include at most 1 classic posed portrait.
-- **Strong Atmosphere & Geometry:** Wet cobblestone night reflections, misty layers, f/1.2 city bokeh, rich color/light contrast, timeless framing.
+## Two Complementary Portrait Modes (Actively Select for BOTH)
+- **Candid > Posed by default:** Strongly prefer candid, unposed, immersed-in-the-moment frames over stiff camera-staring portraits (keep at most 1 standout classic posed portrait per location if it's exceptional, e.g. `DSC07335`).
+
+### Mode A: "Classy, Sultry, Mature" (e.g. `DSC07342`, `DSC07345`, `DSC07346`, `DSC07349`)
+- Poised, contemplative, mysterious European travel-muse energy.
+- Over-the-shoulder glances, graceful profile pauses, upward gaze toward sunlit architecture/ivy, turned-away anonymous mystery.
+- Generous **45–60% vertical architectural headroom** so the environment tells the story around the subject.
+
+### Mode B: "Dynamic, Sexy, Interesting" (e.g. `R0002338`, `R0002341`)
+- **Kinetic full-body energy in motion:** Mid-stride steps with lifted heel & hand lightly pinching/lifting a flowing skirt (effortless S-curve silhouette), open-armed blissful twirls/pivots, head tilted back with eyes closed toward the light, hair/clothing motion.
+- **Immersed / anti-posed gaze:** Absorbed in the moment (eyes closed, rear 3/4 "follow me" momentum, tilted skyward) rather than holding a stiff smile for the lens.
+- **Wide-angle (28mm–35mm) immersive street framing:** Full-body figure sharing the frame with rich textured surroundings; slight low-angle or off-kilter street dynamism is a **plus**, not a flaw!
+- **Punchy shade-vs-sun split light:** Subject in flattering open shade framed against blazing high-key sunlit facades and backlit foliage, with deep rich blacks and tactile street-editorial grit.
+
+## Other Non-Portrait Favorites
+- **Strong Atmosphere & Geometry:** Wet cobblestone night reflections, misty landscape layers, slow-shutter crowd motion around a still subject (`DSC09911`), f/1.2 city bokeh, timeless framing.
 
 ## What to Penalize / Drop
-- **Flat, lifeless lighting** with weak visual punch (e.g., `DSC09053` — flagged "too flat").
-- **Stiff / repetitive posed takes** when a more dynamic, mysterious, or movement-rich frame exists in the same burst.
+- **Flat, lifeless lighting** with weak visual punch (e.g. `DSC09053` — flagged "too flat").
+- **Stiff / repetitive posed takes** when a more dynamic, sultry, or candid movement frame exists in the same burst.
 - **Distracting commercial logos**, harsh overhead canopy blowouts, or subjects passively looking down at a phone/camera screen.
