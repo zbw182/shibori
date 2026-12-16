@@ -19,7 +19,11 @@ This profile is automatically injected into `shibori` Stage 2 (cull), Stage 2.5 
 ## Other Non-Portrait Favorites
 - **Strong Atmosphere & Geometry:** Wet cobblestone night reflections, misty landscape layers, slow-shutter crowd motion around a still subject (`DSC09911`), f/1.2 city bokeh, timeless framing.
 
-## What to Penalize / Drop
+## What to Penalize / HARD REJECT (NEVER Pick Awkward Candids!)
+- **Candid ≠ Awkward!** Never mistake an unflattering mid-action frame for "candid energy":
+  - **HARD REJECT** slack-jawed, mid-speech, deer-in-headlights, or strained half-laugh open mouths (even inside a huge burst — pick the clean relaxed expression or serene profile instead!).
+  - **HARD REJECT** sun-squinted / half-shut eyes or windblown hair plastered awkwardly across the eye/face.
+  - **HARD REJECT** awkward hunched/squatting postures, lens-flare orbs sitting directly on the face/chest, or **foreground photobombers / sneaker piles / picnic clutter**.
 - **Flat, lifeless lighting** with weak visual punch (e.g. `DSC09053` — flagged "too flat").
-- **Stiff / repetitive posed takes** when a more dynamic, sultry, or candid movement frame exists in the same burst.
+- **Stiff / repetitive posed takes** when a more dynamic, sultry, or genuinely flattering candid frame exists in the same burst.
 - **Distracting commercial logos**, harsh overhead canopy blowouts, or subjects passively looking down at a phone/camera screen.
