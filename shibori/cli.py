@@ -45,6 +45,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 DEFAULT_MODEL = os.environ.get("SHIBORI_MODEL", "gemini-3.8-flash")
+DEFAULT_HERO_MODEL = os.environ.get("SHIBORI_HERO_MODEL", "gemini-4-neon")
 TASTE_PROFILE_PATH = Path(__file__).resolve().parent.parent / "taste_profile.md"
 DEFAULT_NO_SELECT_DIR = Path.home() / ".config" / "shibori" / "no_select"
 
@@ -1308,7 +1309,8 @@ def main() -> None:
     parser.add_argument("--max-candidates", type=int, default=256, help="Max burst winners sent to Stage 2 culling (default: 256)")
     parser.add_argument("--burst-window", type=float, default=6.0, help="Seconds window for burst grouping (default: 6.0)")
     parser.add_argument("--workers", type=int, default=12, help="Parallel I/O workers for Stage 1 scan (default: 12)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini model (default: {DEFAULT_MODEL})")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Fast Stage 2 cull model (default: {DEFAULT_MODEL})")
+    parser.add_argument("--hero-model", default=DEFAULT_HERO_MODEL, help=f"Frontier Stage 3/3.5 hero judge model (default: {DEFAULT_HERO_MODEL})")
     parser.add_argument("--write-xmp", action="store_true", help="Write 5-star .xmp sidecars next to winning RAWs")
     parser.add_argument("--exclude-json", type=Path, default=None, help="Exclude filenames/hashes already picked in a prior selected.json")
     parser.add_argument("--no-cache", action="store_true", help="Bypass persistent Stage 1 scan cache")
@@ -1366,10 +1368,10 @@ def main() -> None:
         shortlist = reopen_shortlisted_bursts(shortlist, burst_map, cache_dir, work_dir, model=args.model)
 
     verified = run_hero_verification(
-        shortlist, cache_dir, work_dir, model=args.model, no_select_strip=no_select_strip
+        shortlist, cache_dir, work_dir, model=args.hero_model, no_select_strip=no_select_strip
     )
     verified = [m for m in verified if not any("no-select" in fl.lower() for fl in m.micro_flaws)]
-    heroes = curate_final_set(verified, top_n=args.top, flow=args.flow, cache_dir=cache_dir, work_dir=work_dir, model=args.model)
+    heroes = curate_final_set(verified, top_n=args.top, flow=args.flow, cache_dir=cache_dir, work_dir=work_dir, model=args.hero_model)
 
     hero_sheet = out_dir / "heroes_contact_sheet.jpg"
     cols = min(4, max(2, math.ceil(math.sqrt(len(heroes)))))

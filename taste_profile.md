@@ -1,5 +1,7 @@
 # Photographer Personal Taste Profile (Living Learnings)
 
+**NORTH STAR PHOTOGRAPHY INSPIRATION: Kohki Yamaguchi** — poetic, luminous, cinematic Japanese/European travel & street storytelling, effortless human emotion, atmospheric light, generous environmental storytelling, and timeless editorial restraint.
+
 This profile is automatically injected into `shibori` Stage 2 (cull), Stage 2.5 (burst re-opening), Stage 3 (hero verification), and Stage 4 (set curation).
 
 ## Two Complementary Portrait Modes (Actively Select for BOTH)
