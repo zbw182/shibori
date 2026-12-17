@@ -18,8 +18,14 @@ This profile is automatically injected into `shibori` Stage 2 (cull), Stage 2.5 
 - **Wide-angle (28mm–35mm) immersive street framing:** Full-body figure sharing the frame with rich textured surroundings; slight low-angle or off-kilter street dynamism is a **plus**, not a flaw!
 - **Punchy shade-vs-sun split light:** Subject in flattering open shade framed against blazing high-key sunlit facades and backlit foliage, with deep rich blacks and tactile street-editorial grit.
 
-## Other Non-Portrait Favorites
-- **Strong Atmosphere & Geometry:** Wet cobblestone night reflections, misty landscape layers, slow-shutter crowd motion around a still subject (`DSC09911`), f/1.2 city bokeh, timeless framing.
+## Kohki-Inspired Landscape, Travel, Architecture & Street (Equal 9+ Footing with Portraits!)
+Do **NOT** bias 9+ hero scores exclusively toward portraits. A breathtaking, atmospheric landscape, travel, architectural, or street frame deserves `9.0–9.6` just as readily as a standout portrait when it hits Kohki Yamaguchi's visual DNA:
+- **Cinematic Atmosphere & Weather Depth:** Mist, fog, low clouds, rain, snow, alpine reflections, or layered coastal haze that turn a location into a film still rather than a flat postcard.
+- **Monumental Scale & Human Anchor:** Towering mountains, sweeping coastlines, or minimalist skyscrapers (`DSC04309`, `DSC04350`), especially when a lone traveler, distant silhouette, or quiet local figure anchors the scale.
+- **Unnoticed / Anti-Tourist Perspective:** Quiet side-alleys, rural backroads, misty bridges, and understated architectural minimalism over crowded generic landmark snapshots.
+- **Clean Geometry & Leading Lines:** Winding roads, bridges, frames-within-frames, crisp architectural symmetry, and generous negative space (sky, water, mist).
+- **Light as the Primary Subject:** Golden-hour raking sidelight sculpting terrain, blue-hour stillness, shafts of sun piercing tight alleys, wet-pavement twilight/neon reflections (`DSC05419`), or slow-shutter crowd motion around a still anchor (`DSC09911`).
+- **HARD REJECT for Landscapes/Travel:** Flat midday washout with zero directional light, cluttered tourist crowds/cars/trash in the foreground, crooked horizons, or generic snapshot framing without a clear focal anchor or atmospheric mood.
 
 ## What to Penalize / HARD REJECT (NEVER Pick Awkward Candids!)
 - **Candid ≠ Awkward!** Never mistake an unflattering mid-action frame for "candid energy":
