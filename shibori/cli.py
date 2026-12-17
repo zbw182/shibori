@@ -1148,9 +1148,7 @@ def curate_final_set(
         if len(p_pool) >= top_n:
             pool = p_pool
     elif flow == "landscapes":
-        l_pool = [m for m in pool if m.genre in ("landscape", "street", "architecture", "night")]
-        if len(l_pool) >= top_n:
-            pool = l_pool
+        pool = [m for m in pool if m.genre != "portrait"]
 
     pool.sort(key=lambda m: m.hero_total, reverse=True)
     if len(pool) <= top_n:
@@ -1233,9 +1231,7 @@ def select_diverse_heroes(finalists: list[PhotoMeta], top_n: int, flow: str) -> 
         if len(p_pool) >= top_n:
             pool = p_pool
     elif flow == "landscapes":
-        l_pool = [m for m in pool if m.genre in ("landscape", "street", "architecture", "night")]
-        if len(l_pool) >= top_n:
-            pool = l_pool
+        pool = [m for m in pool if m.genre != "portrait"]
 
     chosen: list[PhotoMeta] = []
     remaining = list(pool)
@@ -1363,7 +1359,13 @@ def main() -> None:
         candidates, cache_dir, work_dir, flow=args.flow, model=args.model, no_select_strip=no_select_strip
     )
     shortlist_n = min(len(culled), max(args.top * 2, 16))
-    shortlist = [m for m in culled if m.genre != "skip" and m.cull_score >= 6.8][:shortlist_n]
+    shortlist = [
+        m for m in culled
+        if m.genre != "skip"
+        and m.cull_score >= 6.8
+        and (args.flow != "landscapes" or m.genre != "portrait")
+        and (args.flow != "portraits" or m.genre == "portrait")
+    ][:shortlist_n]
 
     if shortlist:
         if not args.no_burst_reopen:
