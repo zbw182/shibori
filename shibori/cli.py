@@ -991,10 +991,10 @@ Inspect EVERY frame `[0]`..`[k]` closely for micro-flaws that thumbnails hide:
 Score each frame 1.0-10.0 on these dimensions:
 1. `composition`: framing, balance, leading lines, negative space, decisive geometry
 2. `lighting_and_mood`: quality of light, atmosphere, rim light, mist, neon, golden hour
-3. `story_and_emotion`: human connection, candid timing, narrative pull
-4. `technical_execution`: true sharpness on subject/eyes, clean focus, salvageable exposure
+3. `story_and_emotion`: for portraits/street, human connection, candid timing & narrative pull; for landscapes/travel/architecture/night, **sense of place, atmospheric awe, cinematic Kohki Yamaguchi film-still mood & emotional resonance** (score 9.0-10.0 readily for breathtaking atmospheric travel/landscape frames — NEVER penalize for lacking a human face!)
+4. `technical_execution`: true sharpness on subject/eyes (or crisp depth/micro-detail on landscapes), clean focus, salvageable exposure
 5. `grading_potential`: how dramatically this frame will shine with editorial film color grading
-6. `subject_flattery` (REQUIRED whenever a person/model is the primary subject; set to null ONLY for pure landscapes/architecture with no featured person):
+6. `subject_flattery` (REQUIRED when a person/model is the primary subject; MUST be `null` for `landscape`, `architecture`, `night`, `detail`, or wide travel/street scenes where a person is only a small scale figure):
    - Ask: **Does the model genuinely look GREAT here — would they be thrilled to share this photo of themselves?**
    - 9.0-10.0: Magnetic, effortlessly flattering angle/jawline, radiant/relaxed/confident expression, open expressive eyes with catchlights, flattering light on skin, graceful posture & hands.
    - 7.5-8.9: Good, natural, flattering look with minor imperfections.
@@ -1072,8 +1072,8 @@ def run_hero_verification(
                 chunk[fid].hero_scores = dims
                 if dims:
                     flattery = dims.get("subject_flattery")
-                    is_portrait = chunk[fid].genre == "portrait"
-                    if flattery is not None and is_portrait:
+                    genre = chunk[fid].genre
+                    if flattery is not None and flattery > 0 and genre == "portrait":
                         # For portraits, how good the model looks is the #1 weighted signal (30%)
                         avg = (
                             0.30 * flattery
@@ -1086,8 +1086,8 @@ def run_hero_verification(
                         # Hard gate: an unflattering model photo cannot be rescued by nice bokeh
                         if flattery < 6.8:
                             avg = min(avg, flattery + 0.45)
-                    elif flattery is not None:
-                        # Candid street/travel with a featured person: moderate flattery weight (15%)
+                    elif flattery is not None and flattery > 0 and genre == "street":
+                        # Candid street with a featured person: moderate flattery weight (15%)
                         avg = (
                             0.15 * flattery
                             + 0.22 * dims.get("composition", 7.0)
@@ -1097,12 +1097,13 @@ def run_hero_verification(
                             + 0.13 * dims.get("grading_potential", 7.0)
                         )
                     else:
+                        # Pure landscape, architecture, night, detail, or wide travel scale-figure
                         avg = (
-                            0.24 * dims.get("composition", 7.0)
-                            + 0.24 * dims.get("lighting_and_mood", 7.0)
+                            0.26 * dims.get("composition", 7.0)
+                            + 0.26 * dims.get("lighting_and_mood", 7.0)
                             + 0.20 * dims.get("story_and_emotion", 7.0)
-                            + 0.14 * dims.get("technical_execution", 7.0)
-                            + 0.18 * dims.get("grading_potential", 7.0)
+                            + 0.12 * dims.get("technical_execution", 7.0)
+                            + 0.16 * dims.get("grading_potential", 7.0)
                         )
                     chunk[fid].hero_total = round(avg, 2)
                 chunk[fid].micro_flaws = [str(x) for x in (f_item.get("micro_flaws") or [])]
