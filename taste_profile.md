@@ -25,7 +25,7 @@ Do **NOT** bias 9+ hero scores exclusively toward portraits. A breathtaking, atm
 - **Unnoticed / Anti-Tourist Perspective:** Quiet side-alleys, rural backroads, misty bridges, and understated architectural minimalism over crowded generic landmark snapshots.
 - **Clean Geometry & Leading Lines:** Winding roads, bridges, frames-within-frames, crisp architectural symmetry, and generous negative space (sky, water, mist).
 - **Light as the Primary Subject:** Golden-hour raking sidelight sculpting terrain, blue-hour stillness, shafts of sun piercing tight alleys, wet-pavement twilight/neon reflections (`DSC05419`), or slow-shutter crowd motion around a still anchor (`DSC09911`).
-- **HARD REJECT for Landscapes/Travel:** Flat midday washout with zero directional light, cluttered tourist crowds/cars/trash in the foreground, crooked horizons, or generic snapshot framing without a clear focal anchor or atmospheric mood.
+- **HARD REJECT for Landscapes/Travel:** Flat midday washout with zero directional light, cluttered tourist crowds/cars/trash/plastic bags in the foreground, crooked horizons, prominent commercial clothing logos (e.g. giant `"ESSENTIALS"` text on a shirt), or generic tight-bokeh B-roll (cocktails, food, stray pets) with zero environmental sense of place.
 
 ## What to Penalize / HARD REJECT (NEVER Pick Awkward Candids!)
 - **Candid ≠ Awkward!** Never mistake an unflattering mid-action frame for "candid energy":

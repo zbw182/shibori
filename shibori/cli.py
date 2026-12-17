@@ -1123,7 +1123,7 @@ SET_CURATOR_SYSTEM_PROMPT = """You are a senior magazine photo editor making the
 Your job is to choose the exact target number of heroes (`top_n`) that form the strongest, most cohesive, **100% non-redundant** set.
 
 CRITICAL RULES:
-1. **ZERO NEAR-DUPLICATES:** Never pick two photos of the same person in the same outfit at the same location/scene (even if taken 5-30 minutes apart, at different focal lengths, or portrait vs landscape). When two finalists are from the same scene/outfit, pick ONLY the single strongest one — and for portraits, ALWAYS prefer the one where the model looks better (`subject_flattery`).
+1. **ZERO NEAR-DUPLICATES (CROSS-ORIENTATION & SAME-SCENE):** Never pick two photos of the same person in the same outfit at the same location/scene, AND never pick horizontal + vertical twins of the exact same street corner, intersection, or landmark (even if shot seconds apart at different focal lengths or orientations). For architectural/landmark walks (e.g., foggy skyscrapers or The Vessel), keep at most **1–2 genuinely distinct compositions** of the same landmark — NEVER 3–4 variations of the same foggy tower motif. When two finalists are from the same scene, pick ONLY the single strongest one (and for portraits, ALWAYS prefer higher `subject_flattery`).
 2. **Respect editorial quality:** Favor higher `hero` scores and higher `flat` (model flattery) scores on portraits. Never drop a 9.0+ standout just for forced variety, but DO swap out weaker duplicates for strong distinct moments.
 3. **Respect the requested flow** (`all`, `portraits`, or `landscapes`) and balance lighting moods, locations, and focal lengths across the set.
 
