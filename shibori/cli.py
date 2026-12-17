@@ -1316,6 +1316,7 @@ def main() -> None:
     parser.add_argument("--no-cache", action="store_true", help="Bypass persistent Stage 1 scan cache")
     parser.add_argument("--no-burst-reopen", action="store_true", help="Skip Stage 2.5 burst re-opening")
     parser.add_argument("--no-select-dir", type=Path, default=None, help="Directory of reference portraits of people to exclude (default: ~/.config/shibori/no_select)")
+    parser.add_argument("--min-score", type=float, default=8.9, help="Strict minimum Stage 3 hero score required to select a photo (default: 8.9; returns 0 if none qualify)")
     args = parser.parse_args()
 
     if not args.shoot_dir.is_dir():
@@ -1362,25 +1363,50 @@ def main() -> None:
         candidates, cache_dir, work_dir, flow=args.flow, model=args.model, no_select_strip=no_select_strip
     )
     shortlist_n = min(len(culled), max(args.top * 2, 16))
-    shortlist = [m for m in culled if m.genre != "skip"][:shortlist_n]
+    shortlist = [m for m in culled if m.genre != "skip" and m.cull_score >= 6.8][:shortlist_n]
 
-    if not args.no_burst_reopen:
-        shortlist = reopen_shortlisted_bursts(shortlist, burst_map, cache_dir, work_dir, model=args.model)
+    if shortlist:
+        if not args.no_burst_reopen:
+            shortlist = reopen_shortlisted_bursts(shortlist, burst_map, cache_dir, work_dir, model=args.model)
 
-    verified = run_hero_verification(
-        shortlist, cache_dir, work_dir, model=args.hero_model, no_select_strip=no_select_strip
-    )
-    verified = [m for m in verified if not any("no-select" in fl.lower() for fl in m.micro_flaws)]
-    heroes = curate_final_set(verified, top_n=args.top, flow=args.flow, cache_dir=cache_dir, work_dir=work_dir, model=args.hero_model)
+        verified = run_hero_verification(
+            shortlist, cache_dir, work_dir, model=args.hero_model, no_select_strip=no_select_strip
+        )
+        before_gate = len(verified)
+        verified = [
+            m for m in verified
+            if m.hero_total >= args.min_score and not any("no-select" in fl.lower() for fl in m.micro_flaws)
+        ]
+        print(
+            f"[Quality Gate] {len(verified)}/{before_gate} finalists met min_score >= {args.min_score:.1f}",
+            flush=True,
+        )
+    else:
+        verified = []
 
-    hero_sheet = out_dir / "heroes_contact_sheet.jpg"
-    cols = min(4, max(2, math.ceil(math.sqrt(len(heroes)))))
-    build_contact_sheet(heroes, cache_dir / "thumbs_420", hero_sheet, cols=cols, tile_w=540, tile_h=405, high_res=True)
+    if verified:
+        heroes = curate_final_set(
+            verified,
+            top_n=min(args.top, len(verified)),
+            flow=args.flow,
+            cache_dir=cache_dir,
+            work_dir=work_dir,
+            model=args.hero_model,
+        )
+        heroes = [h for h in heroes if h.hero_total >= args.min_score]
+    else:
+        heroes = []
 
-    if args.write_xmp:
-        for h in heroes:
-            write_xmp_rating(Path(h.path), 5)
-        print(f"Wrote 5-star .xmp sidecars for {len(heroes)} hero RAWs.", flush=True)
+    hero_sheet: Path | None = None
+    if heroes:
+        hero_sheet = out_dir / "heroes_contact_sheet.jpg"
+        cols = min(4, max(2, math.ceil(math.sqrt(len(heroes)))))
+        build_contact_sheet(heroes, cache_dir / "thumbs_420", hero_sheet, cols=cols, tile_w=540, tile_h=405, high_res=True)
+
+        if args.write_xmp:
+            for h in heroes:
+                write_xmp_rating(Path(h.path), 5)
+            print(f"Wrote 5-star .xmp sidecars for {len(heroes)} hero RAWs.", flush=True)
 
     report = {
         "shoot_dir": str(args.shoot_dir.resolve()),
@@ -1388,16 +1414,20 @@ def main() -> None:
         "distinct_moments": len(winners),
         "vision_culled": len(candidates),
         "shortlisted": len(shortlist),
+        "min_score": args.min_score,
         "selected_count": len(heroes),
         "flow": args.flow,
         "elapsed_seconds": round(time.time() - t_start, 2),
-        "hero_sheet": str(hero_sheet),
+        "hero_sheet": str(hero_sheet) if hero_sheet else None,
         "heroes": [asdict(h) for h in heroes],
     }
     report_path = out_dir / "selected.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print(f"\n=== SELECTED TOP {len(heroes)} HEROES ({report['elapsed_seconds']}s) ===", flush=True)
+    if not heroes:
+        print(f"\n=== 0 HEROES SELECTED (no photos met min_score >= {args.min_score:.1f}) ({report['elapsed_seconds']}s) ===", flush=True)
+    else:
+        print(f"\n=== SELECTED TOP {len(heroes)} HEROES (min_score >= {args.min_score:.1f}, {report['elapsed_seconds']}s) ===", flush=True)
     for rank, h in enumerate(heroes, 1):
         flaw_str = f" | flaws: {', '.join(h.micro_flaws)}" if h.micro_flaws else ""
         fl = h.hero_scores.get("subject_flattery")
