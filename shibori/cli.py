@@ -1313,7 +1313,7 @@ def main() -> None:
     parser.add_argument("--no-cache", action="store_true", help="Bypass persistent Stage 1 scan cache")
     parser.add_argument("--no-burst-reopen", action="store_true", help="Skip Stage 2.5 burst re-opening")
     parser.add_argument("--no-select-dir", type=Path, default=None, help="Directory of reference portraits of people to exclude (default: ~/.config/shibori/no_select)")
-    parser.add_argument("--min-score", type=float, default=8.9, help="Strict minimum Stage 3 hero score required to select a photo (default: 8.9; returns 0 if none qualify)")
+    parser.add_argument("--min-score", type=float, default=8.5, help="Strict minimum Stage 3 hero score required to select a photo (default: 8.5; returns 0 if none qualify)")
     args = parser.parse_args()
 
     if not args.shoot_dir.is_dir():
