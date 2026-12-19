@@ -842,7 +842,7 @@ def run_contact_sheet_culling(
                 chunk[fid].genre = str(f_item.get("genre") or "other").lower()
                 chunk[fid].cull_note = str(f_item.get("note") or "")
 
-    with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as ex:
+    with ThreadPoolExecutor(max_workers=min(12, len(chunks))) as ex:
         list(ex.map(cull_sheet, enumerate(chunks)))
 
     candidates.sort(key=lambda m: (m.cull_score, m.tech_score), reverse=True)
@@ -963,7 +963,7 @@ def reopen_shortlisted_bursts(
             print(f"  [warn] burst reopen failed for {winner.filename}: {e}", file=sys.stderr)
         return s_idx, winner, ""
 
-    with ThreadPoolExecutor(max_workers=min(4, len(to_reopen))) as ex:
+    with ThreadPoolExecutor(max_workers=min(10, len(to_reopen))) as ex:
         for s_idx, picked, reason in ex.map(inspect_burst, to_reopen):
             old_name = updated[s_idx].filename
             if picked.filename != old_name:
@@ -1109,7 +1109,7 @@ def run_hero_verification(
                 chunk[fid].micro_flaws = [str(x) for x in (f_item.get("micro_flaws") or [])]
                 chunk[fid].hero_verdict = str(f_item.get("verdict") or "")
 
-    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+    with ThreadPoolExecutor(max_workers=min(10, len(chunks))) as ex:
         list(ex.map(inspect_chunk, enumerate(chunks)))
 
     return shortlist
